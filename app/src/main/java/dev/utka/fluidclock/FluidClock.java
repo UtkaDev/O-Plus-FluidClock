@@ -414,12 +414,10 @@ public final class FluidClock extends XposedModule {
         half4 main(float2 p) {
             half4 src=pixels.eval(p);
             float y=(p.y-bounds.y)/bounds.w;
-            // The vertical kernel still sees the bottom stroke up to three sigma below it.
+            // The native transition can extend the glyph past its layout box.
+            // Continue the terminal blur and opacity instead of revealing raw pixels.
             float maxSigma=level*profile.y*min(15.0,bounds.w*0.017);
-            float tail=max(1.0,3.0*maxSigma);
-            float below=p.y-(bounds.y+bounds.w);
-            if(y<=profile.x || below>=tail || p.x<bounds.x || p.x>bounds.z) return src;
-            if(axis.x>0.5 && below>=0.0)return src;
+            if(y<=profile.x || p.x<bounds.x || p.x>bounds.z) return src;
             float t=pow(smoothstep(profile.x,1.0,y),curve);
             float sigma=t*maxSigma;
             float4 color=float4(src);
@@ -431,15 +429,14 @@ public final class FluidClock extends XposedModule {
                     float2 d=axis*(sigma*x);
                     float2 a=p-d,b=p+d;
                     color+=float4(pixels.eval(a))*w;
-                    if(b.y<bounds.y+bounds.w)color+=float4(pixels.eval(b))*w;
+                    color+=float4(pixels.eval(b))*w;
                     norm+=2.0*w;
                 }
                 color/=norm;
             }
             float fade=smoothstep(profile.z,1.0,y);
             float gain=1.0-level*profile.w*fade;
-            float edge=smoothstep(0.0,tail,below);
-            return mix(half4(color*gain),src,edge);
+            return half4(color*gain);
         }
         """;
     Handler main;
@@ -555,6 +552,12 @@ public final class FluidClock extends XposedModule {
         var old=new java.util.ArrayList<>(digits);
         digits.clear();
         if(strength>0)collect(root);
+        if(strength>0 && digits.isEmpty() && !old.isEmpty() && old.get(0).isAttachedToWindow()){
+            // A zero-size intermediate layout must not flash the unfiltered clock.
+            digits.addAll(old);
+            box.set(previousBox);
+            geometryDirty=true;
+        }
         for(View v:old)if(!digits.contains(v))assign(v,false);
         float next=strength/5f*(1f-doze);
         if(next!=amount || !old.equals(digits) || !previousBox.equals(box))render(next);
@@ -562,48 +565,67 @@ public final class FluidClock extends XposedModule {
     ValueAnimator transitionAnimator;
     float destination;
     static final String[] AOD_KEYS={"Setting_AodEnable","Setting_AodSwitchEnable","Setting_AodState"};
-    boolean fullScreenAod(){
+    boolean hasAodClock(){
         var resolver=root.getContext().getContentResolver();
+        int mode=Settings.Secure.getInt(resolver,AOD_KEYS[2],-1);
+        panoramic=mode==2;
         return Settings.Secure.getInt(resolver,AOD_KEYS[0],0)==1
             && Settings.Secure.getInt(resolver,AOD_KEYS[1],1)==1
-            && Settings.Secure.getInt(resolver,AOD_KEYS[2],-1)==2;
+            && (mode==1 || mode==2);
+    }
+    long detachedAt;
+    float phase;
+    long frameTime;
+    boolean aod, panoramic;
+    java.lang.ref.WeakReference<Object> oneShot;
+    java.lang.reflect.Method getShot,finishShot;
+    boolean releaseInterruptedLock(){
+        Object owner=oneShot==null?null:oneShot.get();
+        if(owner==null)return false;
+        try{
+            if(!"LOCK_ANIM_LAUNCHER".equals(String.valueOf(getShot.invoke(owner))))return false;
+            // ColorOS has a synchronized handoff for a lock animation interrupted
+            // by the notification center. Reuse it only for the same surface state.
+            finishShot.invoke(owner,"OnOrGoingOrLeavingNtfCenter");
+            return true;
+        }catch(ReflectiveOperationException | RuntimeException e){log(Log.WARN,TAG,"Handoff",e);return false;}
+    }
+    void syncPower(){
+        if(root!=null)animateClock(!root.getContext().getSystemService(PowerManager.class).isInteractive());
     }
     void animateClock(boolean sleep){
         if(root==null)return;
-        // With no full-screen AOD there is no second clock state to interpolate to.
-        // Leave the native fade in charge and retain the same glass composition.
-        if(!fullScreenAod()){
-            if(transitionAnimator!=null)transitionAnimator.cancel();
-            destination=doze=0f;
-            if(!sleep || amount!=strength/5f)refresh();
-            return;
+        float target=aod && sleep?1f:0f;
+        if(destination!=target || frameTime==0){
+            destination=target;
+            frameTime=android.os.SystemClock.uptimeMillis();
         }
-        float end=sleep?1f:0f;
-        if(transitionAnimator!=null && transitionAnimator.isRunning()){
-            if(destination==end)return;
-            transitionAnimator.cancel();
+        geometryDirty=true;
+        if(!sleep && panoramic && strength>0 && root.getContext().getSystemService(PowerManager.class).isInteractive() && releaseInterruptedLock()){
+            phase=doze=0f;
+            amount=-1;
+            refresh();
         }
-        destination=end;
-        if(strength==0){doze=end;return;}
-        if(digits.isEmpty())refresh();
-        if(doze==end)return;
-        transitionAnimator=ValueAnimator.ofFloat(doze,end);
-        transitionAnimator.setDuration(Math.max(80,Math.round((sleep?duration(6,options[6]):duration(7,options[7]))*Math.abs(end-doze))));
-        transitionAnimator.addUpdateListener(a->{
-            doze=(float)a.getAnimatedValue();
-            if(digits.isEmpty() && !sleep)refresh();
-            else render(strength/5f*(1f-doze));
-        });
-        transitionAnimator.start();
+        root.postInvalidateOnAnimation();
+    }
+    // Reverse on the same curve. A suspended display must not consume
+    // the whole transition in the first frame after wake.
+    void advanceClock(){
+        if(phase==destination)return;
+        long now=android.os.SystemClock.uptimeMillis();
+        int i=destination==1f?6:7;
+        float step=Math.min(34L,Math.max(0L,now-frameTime))/(float)duration(i,options[i]);
+        frameTime=now;
+        phase=i==6?Math.min(1f,phase+step):Math.max(0f,phase-step);
+        doze=phase*phase*(3f-2f*phase);
+        if(phase!=destination)root.postInvalidateOnAnimation();
     }
     void configure(){
         if(root==null)return;
-        if(!fullScreenAod()){
-            if(transitionAnimator!=null)transitionAnimator.cancel();
-            destination=doze=0f;
-        }else if(!root.getContext().getSystemService(PowerManager.class).isInteractive()){
-            doze=1f;
-        }
+        aod=hasAodClock();
+        boolean sleep=!root.getContext().getSystemService(PowerManager.class).isInteractive();
+        if(doze<0 || strength==0 || !aod)phase=doze=destination=aod && sleep?1f:0f;
+        animateClock(sleep);
         int saved=state(root.getContext());
         options=decode(saved);
         strength=(saved&8)==0?0:options[0];
@@ -613,14 +635,39 @@ public final class FluidClock extends XposedModule {
     ContentObserver observer; void initializeClockObserver(){main=new Handler(Looper.getMainLooper());observer=new ContentObserver(main){
         public void onChange(boolean self){configure();}
     };
-    } final Runnable rescan=this::refresh;
+    }
+    // A cancelled OneShot can re-layout the same clock without reattaching it.
+    // Re-measure after layout, before the next frame is submitted.
+    boolean geometryDirty;
+    final ViewTreeObserver.OnGlobalLayoutListener layoutChanged=()->geometryDirty=true;
+    final ViewTreeObserver.OnPreDrawListener beforeDraw=()->{
+        if(root==null || strength==0 || (!root.isShown() && !geometryDirty))return true;
+        try{
+            advanceClock();
+            if(geometryDirty || digits.isEmpty() || !digits.get(0).isAttachedToWindow()){
+                geometryDirty=false;
+                refresh();
+            }else{
+                float next=strength/5f*(1f-doze);
+                if(next!=amount)render(next);
+            }
+        }catch(RuntimeException e){
+            log(Log.WARN,TAG,"Clock layout",e);
+        }
+        return true;
+    };
     void releaseClockViews(){
         if(root==null)return;
         root.getContext().getContentResolver().unregisterContentObserver(observer);
-        main.removeCallbacks(rescan);
+        ViewTreeObserver tree=root.getViewTreeObserver();
+        if(tree.isAlive()){
+            tree.removeOnGlobalLayoutListener(layoutChanged);
+            tree.removeOnPreDrawListener(beforeDraw);
+        }
 
         if(transitionAnimator!=null)transitionAnimator.cancel();
-        render(0);digits.clear();root=null;doze=-1;
+        render(0);digits.clear();root=null;
+        detachedAt=android.os.SystemClock.uptimeMillis();
     }
     void installShade(ClassLoader loader)throws Exception{
         initializeClockObserver(); trackGlass(); log(Log.WARN,TAG,"Installing clock hooks"); Class<?> slider=loader.loadClass("com.oplus.systemui.keyguard.view.CustomOplusKeyguardStyleClock");
@@ -628,25 +675,56 @@ public final class FluidClock extends XposedModule {
             Object result=chain.proceed();
             releaseClockViews();
             root=(View)chain.getThisObject();
+            if(android.os.SystemClock.uptimeMillis()-detachedAt>500)doze=-1;
             log(Log.WARN,TAG,"Clock attached"); Context c=root.getContext();
-            if(doze<0)doze=c.getSystemService(PowerManager.class).isInteractive()?0:1;
+
             c.getContentResolver().registerContentObserver(Settings.System.getUriFor(KEY),false,observer);
             for(String key:AOD_KEYS)
                 c.getContentResolver().registerContentObserver(Settings.Secure.getUriFor(key),false,observer);
             configure();
-            main.postDelayed(rescan,1200);
+            geometryDirty=true;
+            root.getViewTreeObserver().addOnGlobalLayoutListener(layoutChanged);
+            root.getViewTreeObserver().addOnPreDrawListener(beforeDraw);
             return result;
         });
         hook(slider.getDeclaredMethod("onDetachedFromWindow")).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain->{
             if(chain.getThisObject()==root)releaseClockViews();
             return chain.proceed();
         });
+        // Some ColorOS builds deliver or replay a clock state independently
+        // of the wake lifecycle. Never replay a stale state after reversal.
+        try{
+            Class<?> controller=loader.loadClass("com.oplus.systemui.keyguard.clockstyle.KeyguardStyleClockControllerImpl");
+            hook(controller.getDeclaredMethod("deliverPluginClockState",int.class,String.class,int.class,boolean.class,boolean.class))
+                .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain->{
+                    Object result=chain.proceed();
+                    int state=(Integer)chain.getArgs().get(0);
+                    if(state==2 || state==3 || state==5){
+                        if(Looper.myLooper()==Looper.getMainLooper())syncPower();
+                        else main.post(this::syncPower);
+                    }
+                    return result;
+                });
+        }catch(ReflectiveOperationException | LinkageError | RuntimeException ignored){}
+        try{
+            Class<?> shots=loader.loadClass("com.oplus.systemui.keyguard.oneshot.OneShotAnimController");
+            getShot=shots.getDeclaredMethod("getOneShotState");
+            finishShot=shots.getDeclaredMethod("handleSleepOrOccluded",String.class);
+            getShot.setAccessible(true); finishShot.setAccessible(true); hook(shots.getDeclaredMethod("doStartLockAnim",android.view.SurfaceControl.class)).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain->{
+                oneShot=new java.lang.ref.WeakReference<>(chain.getThisObject());
+                return chain.proceed();
+            });
+        }catch(ReflectiveOperationException | RuntimeException | LinkageError ignored){}
         Class<?> life=loader.loadClass("com.android.systemui.keyguard.WakefulnessLifecycle");
         for(boolean sleep:new boolean[]{true,false}){
             String name=sleep?"dispatchStartedGoingToSleep":"dispatchStartedWakingUp";
             hook(life.getDeclaredMethod(name,int.class)).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain->{
+                boolean early=!sleep && panoramic && Looper.myLooper()==Looper.getMainLooper();
+                if(early)animateClock(false);
                 Object result=chain.proceed();
-                animateClock(sleep);
+                if(early)return result;
+                if(Looper.myLooper()==Looper.getMainLooper())animateClock(sleep);
+                else main.post(this::syncPower);
                 return result;
             });
         }

@@ -5,7 +5,7 @@
 
 # O-Plus FluidClock
 
-[**Download APK · 1.0.0**](https://github.com/UtkaDev/O-Plus-FluidClock/releases/download/v1.0.0/O-Plus-FluidClock-1.0.0.apk) · [All releases](https://github.com/UtkaDev/O-Plus-FluidClock/releases) · [Installation](#installation) · [Recovery](#recovery)
+[**Download APK · 1.0.6**](https://github.com/UtkaDev/O-Plus-FluidClock/releases/download/v1.0.6/O-Plus-FluidClock-1.0.6.apk) · [All releases](https://github.com/UtkaDev/O-Plus-FluidClock/releases) · [Installation](#installation) · [Recovery](#recovery)
 
 FluidClock keeps the top of the original ColorOS clock sharp and gradually softens the digits and separator toward the wallpaper. Adjust the effect directly in the lock screen editor.
 
@@ -30,7 +30,7 @@ The module depends on ColorOS clock and wallpaper editor components. The Android
 
 ## Installation
 
-1. Download the signed APK above. Verify its SHA-256 against the [release checksum](https://github.com/UtkaDev/O-Plus-FluidClock/releases/download/v1.0.0/SHA256SUMS.txt).
+1. Download the signed APK above. Verify its SHA-256 against the [release checksum](https://github.com/UtkaDev/O-Plus-FluidClock/releases/download/v1.0.6/SHA256SUMS.txt).
 2. Install the APK and enable **O-Plus FluidClock** in LSPosed.
 3. Check both **System UI** (`com.android.systemui`) and **Wallpapers** (`com.oplus.wallpapers`). Reboot.
 4. Open your lock screen wallpaper editor and select **Effects → Fluid Clock**. Use a large digital clock. Changes to FluidClock are saved immediately.
